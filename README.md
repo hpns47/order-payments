@@ -1,75 +1,131 @@
 # Order & Payment Microservices Platform
 
 **Course:** Advanced Programming 2  
-**Assignment 2:** gRPC Migration & Contract-First Development
-
----
-
-## Repository Links
-
-| Repository | Purpose |
-|---|---|
-| 🔷 **Proto Repo** (`proto-repo/`) | Contains only `.proto` source files. Defines all service contracts. |
-| 🟩 **Contracts Repo** (`contracts-repo/`) | Auto-generated `*.pb.go` files consumed by services via `go get`. |
-
-> Both repositories live inside this monorepo for local development. In production, they would be separate GitHub repositories, and the GitHub Action in `proto-repo/.github/workflows/generate.yml` would automatically push generated code to the contracts repo on every push to `main`.
+**Assignment 3:** Event-Driven Architecture with Message Queues
 
 ---
 
 ## Architecture Overview
 
 ```
-┌────────────────────────────────────────────────────────────────────── ┐
-│                        Client (Browser / curl)                         │
-└────────────────────────┬───────────────────────────────────────────────┘
-                         │ REST (HTTP/1.1)
-                         ▼
-┌────────────────────────────────────────────────────────────────────────┐
-│                    Order Service  :8081                                │
-│  ┌─────────────┐  ┌────────────────┐  ┌──────────────────────────┐   │
-│  │ HTTP Handler│  │   Use Case     │  │   Postgres Repository    │   │
-│  │  (Gin REST) │─▶│ (Business Logic│─▶│     order_db :5436       │   │
-│  └─────────────┘  └────────────────┘  └──────────────────────────┘   │
-│         │                                        │ pg_notify            │
-│         │ gRPC ProcessPayment                    │ (LISTEN/NOTIFY)      │
-│         ▼                                        ▼                      │
-│  ┌──────────────┐                  ┌─────────────────────────────────┐ │
-│  │ gRPC Client  │                  │  gRPC Server :50052             │ │
-│  │ (payment)    │                  │  SubscribeToOrderUpdates stream │ │
-│  └──────────────┘                  └─────────────────────────────────┘ │
-└────────┬───────────────────────────────────────────────────────────────┘
-         │ gRPC (HTTP/2)  :50051
-         ▼
-┌────────────────────────────────────────────────────────────────────────┐
-│                   Payment Service  :8082  (REST) / :50051 (gRPC)      │
-│  ┌─────────────────┐  ┌────────────────┐  ┌───────────────────────┐  │
-│  │  gRPC Handler   │  │   Use Case     │  │  Postgres Repository  │  │
-│  │ ProcessPayment  │─▶│ (Authorize/    │─▶│    payment_db :5436   │  │
-│  └─────────────────┘  │  Decline)      │  └───────────────────────┘  │
-│                        └────────────────┘                              │
-└────────────────────────────────────────────────────────────────────────┘
-         │
-         ▼
-┌────────────────────────────────────────────────────────────────────────┐
-│        Test Client (test-client/)                                      │
-│   gRPC stream subscriber → connects to Order Service :50052            │
-│   Receives real-time OrderStatusUpdate events from DB NOTIFY           │
-└────────────────────────────────────────────────────────────────────────┘
+┌──────────────────────────────────────────────────────────────────────────┐
+│                        Client (Browser / curl)                           │
+└──────────────────────────────┬───────────────────────────────────────────┘
+                               │ REST (HTTP/1.1)
+                               ▼
+┌──────────────────────────────────────────────────────────────────────────┐
+│                       Order Service  :8081                               │
+│  ┌─────────────┐  ┌────────────────┐  ┌──────────────────────────────┐  │
+│  │ HTTP Handler│  │   Use Case     │  │   Postgres Repository        │  │
+│  │  (Gin REST) │─▶│ (Business Logic│─▶│     order_db :5432           │  │
+│  └─────────────┘  └────────────────┘  └──────────────────────────────┘  │
+│         │                                        │ pg_notify              │
+│         │ gRPC ProcessPayment                    │ (LISTEN/NOTIFY)        │
+│         ▼                                        ▼                        │
+│  ┌──────────────┐                  ┌───────────────────────────────────┐  │
+│  │ gRPC Client  │                  │  gRPC Server :50052               │  │
+│  │ (payment)    │                  │  SubscribeToOrderUpdates stream   │  │
+│  └──────────────┘                  └───────────────────────────────────┘  │
+└────────────┬─────────────────────────────────────────────────────────────┘
+             │ gRPC (HTTP/2)  :50051
+             ▼
+┌──────────────────────────────────────────────────────────────────────────┐
+│                Payment Service  :8082 (REST) / :50051 (gRPC)            │
+│  ┌─────────────────┐  ┌────────────────┐  ┌───────────────────────────┐ │
+│  │  gRPC Handler   │  │   Use Case     │  │  Postgres Repository      │ │
+│  │ ProcessPayment  │─▶│ (Authorize /   │─▶│    payment_db :5432       │ │
+│  └─────────────────┘  │  Decline)      │  └───────────────────────────┘ │
+│                        └───────┬────────┘                                │
+│                                │ PublishPaymentEvent (after DB commit)   │
+│                                ▼                                          │
+│                   ┌─────────────────────────┐                            │
+│                   │  RabbitMQ Publisher      │                            │
+│                   │  queue: payment.completed│                            │
+│                   └─────────────────────────┘                            │
+└──────────────────────────────────────────────────────────────────────────┘
+                               │
+                               │ AMQP :5672
+                               ▼
+┌──────────────────────────────────────────────────────────────────────────┐
+│               RabbitMQ  :5672 (AMQP) / :15672 (Management UI)           │
+│  ┌────────────────────────────────────────────────────────────────────┐  │
+│  │  Exchange: payment.dlx (DLX)    Queue: payment.completed.dlq      │  │
+│  │  Queue: payment.completed (durable, x-dead-letter-exchange=dlx)   │  │
+│  └────────────────────────────────────────────────────────────────────┘  │
+└──────────────────────────────────────────────────────────────────────────┘
+                               │ AMQP consume
+                               ▼
+┌──────────────────────────────────────────────────────────────────────────┐
+│                     Notification Service                                 │
+│  ┌──────────────────────────────────────────────────────────────────┐    │
+│  │  RabbitMQ Consumer                                               │    │
+│  │  • Manual ACK (autoAck: false)                                   │    │
+│  │  • Idempotency store (in-memory map by event_id)                 │    │
+│  │  • DLQ routing after 3 failed attempts                           │    │
+│  │  • Graceful shutdown via os/signal                               │    │
+│  └──────────────────────────────────────────────────────────────────┘    │
+│                                                                           │
+│  Output: [Notification] Sent email to user@example.com for Order #...    │
+└──────────────────────────────────────────────────────────────────────────┘
 ```
 
-### Contract-First Workflow
+---
+
+## Event Flow
 
 ```
-proto-repo/               contracts-repo/
-  payment/payment.proto  ─→  payment/payment.pb.go
-  order/order.proto      ─→  payment/payment_grpc.pb.go
-                         ─→  order/order.pb.go
-  .github/workflows/     ─→  order/order_grpc.pb.go
-    generate.yml
-  (GitHub Action pushes
-   generated code here
-   automatically on push)
+POST /orders  →  Order Service  →  gRPC ProcessPayment  →  Payment Service
+                                                                │
+                                                       DB commit (Authorized)
+                                                                │
+                                                       Publish to RabbitMQ
+                                                       queue: payment.completed
+                                                                │
+                                                       Notification Service
+                                                       consumes message
+                                                                │
+                                              [Notification] Sent email to
+                                              user@example.com for Order #X
 ```
+
+---
+
+## Idempotency Strategy
+
+The Notification Service uses an **in-memory map** (`map[string]struct{}`) protected by a `sync.Mutex` to track processed event IDs.
+
+- Every `PaymentEvent` carries an `event_id` equal to the payment's UUID (generated once at processing time).
+- Before processing a message, the consumer checks if `event_id` is already in the store.
+- If found → the message is `Ack`'ed immediately without printing the notification (duplicate suppressed).
+- If not found → the notification is printed, then `event_id` is stored and the message is `Ack`'ed.
+
+This guarantees that even if RabbitMQ redelivers the same message (e.g., after a crash before ACK), the email log appears exactly once.
+
+---
+
+## ACK Logic
+
+Auto-acknowledge is **disabled** (`autoAck: false`). The flow for each delivery:
+
+| Scenario | Action |
+|---|---|
+| Unmarshal error (malformed JSON) | `Nack(requeue=false)` → routed to DLQ |
+| Duplicate `event_id` | `Ack` (discard silently) |
+| Simulated permanent failure (`order_id = "fail-order"`) | `Nack(requeue=true)` up to 3 attempts, then `Nack(requeue=false)` → DLQ |
+| Successful processing | Log notification → `Ack` |
+
+A message is only acknowledged **after** the log line is successfully printed. If the service crashes between receiving and printing, RabbitMQ redelivers to the next available consumer (at-least-once delivery).
+
+---
+
+## Dead Letter Queue (DLQ)
+
+The broker is configured with:
+- **DLX** (`payment.dlx`): a durable direct exchange
+- **DLQ** (`payment.completed.dlq`): a durable queue bound to the DLX
+- **Main queue** (`payment.completed`): declares `x-dead-letter-exchange: payment.dlx`
+
+When a message is `Nack`'d with `requeue=false`, RabbitMQ automatically moves it to the DLQ. To demonstrate: send an order with `order_id = "fail-order"` — the consumer will retry 3 times and then route the message to the DLQ, visible in the RabbitMQ Management UI at `http://localhost:15672`.
 
 ---
 
@@ -77,108 +133,65 @@ proto-repo/               contracts-repo/
 
 ```
 order-payment-platform/
-├── proto-repo/                        # Repository A: .proto source files
-│   ├── payment/payment.proto
-│   ├── order/order.proto
-│   └── .github/workflows/generate.yml  # GitHub Action for remote generation
-│
-├── contracts-repo/                    # Repository B: generated Go code
-│   ├── go.mod  (module github.com/hpns47/contracts)
-│   ├── payment/payment.pb.go
-│   ├── payment/payment_grpc.pb.go
-│   ├── order/order.pb.go
-│   └── order/order_grpc.pb.go
-│
+├── proto-repo/                        # .proto source files
+├── contracts-repo/                    # generated Go code (pb.go)
 ├── order-service/
-│   ├── .env
-│   ├── cmd/main.go                    # Composition root, starts REST+gRPC
+│   ├── cmd/main.go
 │   └── internal/
-│       ├── domain/order.go            # Entity + Repository & PaymentClient interfaces
-│       ├── usecase/order_usecase.go   # Business logic (UNCHANGED from A1)
+│       ├── domain/order.go
+│       ├── usecase/order_usecase.go
 │       ├── repository/
-│       │   ├── order.go               # PostgreSQL adapter
-│       │   └── payment_grpc_client.go # gRPC adapter (replaces REST client)
 │       └── transport/
-│           ├── http/handler.go        # REST handlers (UNCHANGED from A1)
-│           └── grpc/handler.go        # SubscribeToOrderUpdates stream server
-│
 ├── payment-service/
-│   ├── .env
-│   ├── cmd/main.go                    # Runs HTTP :8082 + gRPC :50051 concurrently
+│   ├── cmd/main.go                    # Graceful shutdown + RabbitMQ setup
 │   └── internal/
-│       ├── domain/payment.go
-│       ├── usecase/payment_usecase.go # Business logic (UNCHANGED from A1)
-│       ├── repository/payment.go
+│       ├── domain/
+│       │   ├── payment.go
+│       │   └── event.go               # PaymentEvent + EventPublisher interface
+│       ├── messaging/
+│       │   └── rabbitmq_publisher.go  # RabbitMQ producer (Infrastructure layer)
+│       ├── usecase/payment_usecase.go # Calls publisher after DB commit
+│       ├── repository/
 │       └── transport/
-│           ├── http/handler.go        # GET /payments/:id REST (unchanged)
-│           └── grpc/handler.go        # ProcessPayment gRPC server
-│
-├── test-client/
-│   └── main.go                        # gRPC streaming subscriber demo
-│
-├── init-db/setup.sql                  # Schema + pg_notify trigger
+├── notification-service/              # NEW — Assignment 3
+│   ├── cmd/main.go                    # os/signal graceful shutdown
+│   ├── Dockerfile
+│   └── internal/
+│       ├── domain/event.go            # PaymentEvent (decoupled from other services)
+│       └── consumer/
+│           └── rabbitmq_consumer.go   # Manual ACKs, idempotency, DLQ
+├── init-db/setup.sql
 └── docker-compose.yml
 ```
 
 ---
 
+## Running the System
+
+```bash
+docker compose up --build
+```
+
+| Service | Port | Purpose |
+|---|---|---|
+| Order REST | `8081` | Create / query orders |
+| Payment REST | `8082` | Query payment status |
+| Payment gRPC | `50051` | Internal (Order→Payment) |
+| Order gRPC Stream | `50052` | Real-time order updates |
+| PostgreSQL | `5436` | Persistent storage |
+| RabbitMQ AMQP | `5672` | Message broker |
+| RabbitMQ UI | `15672` | Management console (guest/guest) |
+
+---
+
 ## Environment Variables
 
-### `order-service/.env`
-| Variable | Default | Description |
+| Variable | Service | Default |
 |---|---|---|
-| `DB_HOST` | `localhost` | PostgreSQL host |
-| `DB_PORT` | `5436` | PostgreSQL port |
-| `DB_USER` | `postgres` | DB username |
-| `DB_PASSWORD` | `1234` | DB password |
-| `DB_NAME` | `order_db` | Database name |
-| `PAYMENT_GRPC_ADDR` | `localhost:50051` | Payment Service gRPC address |
-| `ORDER_GRPC_PORT` | `50052` | Port for Order streaming gRPC server |
-
-### `payment-service/.env`
-| Variable | Default | Description |
-|---|---|---|
-| `DB_HOST` | `localhost` | PostgreSQL host |
-| `DB_PORT` | `5436` | PostgreSQL port |
-| `DB_USER` | `postgres` | DB username |
-| `DB_PASSWORD` | `1234` | DB password |
-| `DB_NAME` | `payment_db` | Database name |
-| `PAYMENT_GRPC_PORT` | `50051` | Payment gRPC server port |
-
----
-
----
-
-## 🚀 One-Command Demo
-
-To verify all assignment requirements (gRPC comms, Streaming, Interceptor, Docker, Postgres Notify) automatically, run:
-
-```bash
-./demo.sh
-```
-
-This script will:
-1.  **Orchestrate** the entire system using `docker-compose`.
-2.  **Verify** the REST-to-gRPC synchronous bridge.
-3.  **Confirm** the gRPC Logging Interceptor is active.
-4.  **Demonstrate** live Server-Side Streaming driven by PostgreSQL triggers.
-5.  **Test** gRPC error code mapping for declined payments.
-
----
-
-## 🐳 Docker Deployment
-
-The system is fully containerized. To run it manually:
-
-```bash
-docker compose up --build -d
-```
-
-| Service | Port | Internal Communication |
-|---|---|---|
-| Order REST | `8081` | External clients |
-| Order gRPC Stream | `50052` | External subscribers |
-| Payment gRPC | `50051` | Order Service (Internal) |
-| Payment REST | `8082` | Monitoring/Queries |
-| PostgreSQL | `5436` | Persistent Storage |
-
+| `DB_HOST` | order, payment | `localhost` |
+| `DB_PORT` | order, payment | `5432` |
+| `DB_USER` | order, payment | `postgres` |
+| `DB_PASSWORD` | order, payment | `1234` |
+| `DB_NAME` | order, payment | `order_db` / `payment_db` |
+| `PAYMENT_GRPC_ADDR` | order | `localhost:50051` |
+| `RABBITMQ_URL` | payment, notification | `amqp://guest:guest@localhost:5672/` |

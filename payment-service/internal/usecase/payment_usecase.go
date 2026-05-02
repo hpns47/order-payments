@@ -2,8 +2,8 @@ package usecase
 
 import (
 	"errors"
+	"log"
 	"payment-service/internal/domain"
-
 	"time"
 
 	"github.com/google/uuid"
@@ -11,10 +11,14 @@ import (
 
 type PaymentUseCase struct {
 	paymentRepository domain.PaymentRepository
+	eventPublisher    domain.EventPublisher
 }
 
-func NewPaymentUseCase(repository domain.PaymentRepository) *PaymentUseCase {
-	return &PaymentUseCase{paymentRepository: repository}
+func NewPaymentUseCase(repository domain.PaymentRepository, publisher domain.EventPublisher) *PaymentUseCase {
+	return &PaymentUseCase{
+		paymentRepository: repository,
+		eventPublisher:    publisher,
+	}
 }
 
 func (useCase *PaymentUseCase) ProcessPayment(orderID string, amount int64) (*domain.Payment, error) {
@@ -38,6 +42,17 @@ func (useCase *PaymentUseCase) ProcessPayment(orderID string, amount int64) (*do
 
 	if status == "Declined" {
 		return payment, errors.New("payment declined: limit exceeded")
+	}
+
+	event := &domain.PaymentEvent{
+		EventID:       payment.ID,
+		OrderID:       payment.OrderID,
+		Amount:        payment.Amount,
+		CustomerEmail: "user@example.com",
+		Status:        payment.Status,
+	}
+	if err := useCase.eventPublisher.PublishPaymentEvent(event); err != nil {
+		log.Printf("Failed to publish payment event for order %s: %v", orderID, err)
 	}
 
 	return payment, nil

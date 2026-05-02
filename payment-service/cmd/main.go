@@ -1,16 +1,24 @@
 package main
 
 import (
+	"context"
 	"database/sql"
+	"errors"
 	"fmt"
 	"log"
 	"net"
+	"net/http"
 	"os"
+	"os/signal"
+	"syscall"
+	"time"
 
+	"payment-service/internal/messaging"
 	"payment-service/internal/repository"
-	httptransport "payment-service/internal/transport/http"
 	grpctransport "payment-service/internal/transport/grpc"
+	httptransport "payment-service/internal/transport/http"
 	"payment-service/internal/usecase"
+
 	pb "github.com/hpns47/contracts/payment"
 
 	"github.com/gin-gonic/gin"
@@ -46,41 +54,63 @@ func main() {
 		log.Fatalf("Failed to ping payment db: %v", err)
 	}
 
+	rabbitmqURL := getEnv("RABBITMQ_URL", "amqp://guest:guest@localhost:5672/")
+	publisher, err := messaging.NewRabbitMQPublisher(rabbitmqURL)
+	if err != nil {
+		log.Fatalf("Failed to connect to RabbitMQ: %v", err)
+	}
+	defer publisher.Close()
+
 	paymentRepository := repository.NewPostgresPaymentRepository(databaseConnection)
-	paymentUseCase := usecase.NewPaymentUseCase(paymentRepository)
-	
+	paymentUseCase := usecase.NewPaymentUseCase(paymentRepository, publisher)
+
 	paymentHttpHandler := httptransport.NewPaymentHandler(paymentUseCase)
 	paymentGrpcHandler := grpctransport.NewPaymentGrpcHandler(paymentUseCase)
 
 	router := gin.Default()
 	router.GET("/payments/:order_id", paymentHttpHandler.GetPaymentStatus)
 
-	grpcPort := os.Getenv("PAYMENT_GRPC_PORT")
-	if grpcPort == "" {
-		grpcPort = "50051"
-	}
+	grpcPort := getEnv("PAYMENT_GRPC_PORT", "50051")
 	grpcServerPort := ":" + grpcPort
-	
+
 	grpcServer := grpc.NewServer(
 		grpc.UnaryInterceptor(grpctransport.LoggingInterceptor),
 	)
 	pb.RegisterPaymentServiceServer(grpcServer, paymentGrpcHandler)
-	
-	listener, err := net.Listen("tcp", grpcServerPort)
+
+	grpcListener, err := net.Listen("tcp", grpcServerPort)
 	if err != nil {
 		log.Fatalf("Failed to listen for gRPC: %v", err)
 	}
-	
+
 	go func() {
 		log.Printf("Payment gRPC Service starting on %s", grpcServerPort)
-		if err := grpcServer.Serve(listener); err != nil {
+		if err := grpcServer.Serve(grpcListener); err != nil {
 			log.Fatalf("Failed to serve gRPC: %v", err)
 		}
 	}()
 
-	serverPort := ":8082"
-	log.Printf("Payment REST Service starts on %s", serverPort)
-	if err := router.Run(serverPort); err != nil {
-		log.Fatalf("Failed to run payment REST service: %v", err)
+	restPort := ":8082"
+	httpServer := &http.Server{
+		Addr:    restPort,
+		Handler: router,
 	}
+
+	go func() {
+		log.Printf("Payment REST Service starts on %s", restPort)
+		if err := httpServer.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+			log.Fatalf("Failed to run payment REST service: %v", err)
+		}
+	}()
+
+	quit := make(chan os.Signal, 1)
+	signal.Notify(quit, syscall.SIGINT, syscall.SIGTERM)
+	<-quit
+
+	log.Println("Shutting down payment service...")
+	grpcServer.GracefulStop()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	httpServer.Shutdown(ctx)
 }
